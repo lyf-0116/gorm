@@ -384,29 +384,99 @@ func (db *DB) FirstOrCreate(dest interface{}, conds ...interface{}) (tx *DB) {
 			result.assignInterfacesToValue(db.Statement.assigns...)
 		}
 
-		return tx.Create(dest)
+		return tx.createOrFirst(dest, conds)
 	} else if len(db.Statement.assigns) > 0 {
-		exprs := tx.Statement.BuildCondition(db.Statement.assigns[0], db.Statement.assigns[1:]...)
-		assigns := map[string]interface{}{}
-		for i := 0; i < len(exprs); i++ {
-			expr := exprs[i]
-
-			if eq, ok := expr.(clause.AndConditions); ok {
-				exprs = append(exprs, eq.Exprs...)
-			} else if eq, ok := expr.(clause.Eq); ok {
-				switch column := eq.Column.(type) {
-				case string:
-					assigns[column] = eq.Value
-				case clause.Column:
-					assigns[column.Name] = eq.Value
-				}
-			}
-		}
-
-		return tx.Model(dest).Updates(assigns)
+		return tx.assignFirstOrCreate(dest, db.Statement.assigns)
 	}
 
 	return tx
+}
+
+func (db *DB) assignFirstOrCreate(dest interface{}, assignsToApply []interface{}) *DB {
+	exprs := db.Statement.BuildCondition(assignsToApply[0], assignsToApply[1:]...)
+	assigns := map[string]interface{}{}
+	for i := 0; i < len(exprs); i++ {
+		expr := exprs[i]
+
+		if eq, ok := expr.(clause.AndConditions); ok {
+			exprs = append(exprs, eq.Exprs...)
+		} else if eq, ok := expr.(clause.Eq); ok {
+			switch column := eq.Column.(type) {
+			case string:
+				assigns[column] = eq.Value
+			case clause.Column:
+				assigns[column.Name] = eq.Value
+			}
+		}
+	}
+
+	return db.Model(dest).Updates(assigns)
+}
+
+func (db *DB) createOrFirst(dest interface{}, conds []interface{}) (tx *DB) {
+	base := db.Session(&Session{})
+	savePoint := ""
+
+	// A duplicate key error aborts the whole transaction on PostgreSQL. Wrap the
+	// insert in a savepoint when the caller already has an active transaction so
+	// the conflict can be rolled back and normalized into the existing row.
+	if _, ok := base.Statement.ConnPool.(TxCommitter); ok {
+		savePoint = fmt.Sprintf("sp%d", new(maphash.Hash).Sum64())
+		if spTx := base.Session(&Session{}).SavePoint(savePoint); spTx.Error != nil {
+			savePoint = ""
+		}
+	}
+
+	tx = db.Create(dest)
+	if tx.Error == nil {
+		return tx
+	}
+
+	if savePoint != "" {
+		if rbTx := base.Session(&Session{}).RollbackTo(savePoint); rbTx.Error != nil {
+			tx.AddError(rbTx.Error)
+			return tx
+		}
+	}
+
+	if !db.isDuplicatedKeyError(tx.Error) {
+		return tx
+	}
+
+	queryTx := base.Session(&Session{}).Limit(1).Order(clause.OrderByColumn{
+		Column: clause.Column{Table: clause.CurrentTable, Name: clause.PrimaryKey},
+	})
+	if savePoint != "" {
+		switch base.Dialector.Name() {
+		case "mysql", "postgres", "gaussdb":
+			// MySQL's REPEATABLE READ uses the transaction snapshot for regular
+			// reads. A locking read sees the row committed by the winning writer.
+			queryTx = queryTx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate})
+		}
+	}
+
+	result := queryTx.Find(dest, conds...)
+	if result.Error == nil && result.RowsAffected > 0 {
+		if len(db.Statement.assigns) > 0 {
+			return base.assignFirstOrCreate(dest, db.Statement.assigns)
+		}
+		return result
+	}
+
+	return tx
+}
+
+func (db *DB) isDuplicatedKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDuplicatedKey) {
+		return true
+	}
+	if translator, ok := db.Dialector.(ErrorTranslator); ok {
+		return errors.Is(translator.Translate(err), ErrDuplicatedKey)
+	}
+	return false
 }
 
 // Update updates column with value using callbacks. Reference: https://gorm.io/docs/update.html#Update-Changed-Fields

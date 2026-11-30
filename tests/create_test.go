@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sync"
 	"testing"
 	"time"
 
@@ -563,6 +564,156 @@ func TestFirstOrCreateRowsAffected(t *testing.T) {
 	res = DB.FirstOrCreate(&user, "name = ?", user.Name)
 	if res.Error != nil || res.RowsAffected != 0 {
 		t.Fatalf("first or create rows affect err:%v rows:%d", res.Error, res.RowsAffected)
+	}
+}
+
+type firstOrCreateRaceUser struct {
+	ID           uint
+	Email        string `gorm:"uniqueIndex;not null"`
+	Name         string
+	beforeCreate func()
+}
+
+func (u *firstOrCreateRaceUser) BeforeCreate(*gorm.DB) error {
+	if u.beforeCreate != nil {
+		u.beforeCreate()
+	}
+	return nil
+}
+
+func TestFirstOrCreateConcurrent(t *testing.T) {
+	if err := DB.Migrator().DropTable(&firstOrCreateRaceUser{}); err != nil {
+		t.Fatalf("failed to drop table, got error %v", err)
+	}
+	if err := DB.AutoMigrate(&firstOrCreateRaceUser{}); err != nil {
+		t.Fatalf("failed to migrate table, got error %v", err)
+	}
+
+	email := fmt.Sprintf("first-or-create-%d@example.com", time.Now().UnixNano())
+	var ready sync.WaitGroup
+	ready.Add(2)
+	release := make(chan struct{})
+
+	type result struct {
+		user         firstOrCreateRaceUser
+		err          error
+		rowsAffected int64
+	}
+	results := make(chan result, 2)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			user := firstOrCreateRaceUser{Email: email}
+			user.beforeCreate = func() {
+				ready.Done()
+				<-release
+			}
+			tx := DB.Where(&firstOrCreateRaceUser{Email: email}).
+				Attrs(&firstOrCreateRaceUser{Name: fmt.Sprintf("user-%d", i)}).
+				FirstOrCreate(&user)
+			results <- result{user: user, err: tx.Error, rowsAffected: tx.RowsAffected}
+		}(i)
+	}
+
+	ready.Wait()
+	close(release)
+	wg.Wait()
+	close(results)
+
+	createdName := ""
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("failed to first or create, got error %v", result.err)
+		}
+		if result.user.ID == 0 {
+			t.Fatalf("expected user to be found or created, got %+v", result.user)
+		}
+		if result.user.Name != "user-0" && result.user.Name != "user-1" {
+			t.Fatalf("expected attrs to be applied, got %+v", result.user)
+		}
+		if createdName == "" {
+			createdName = result.user.Name
+		} else if result.user.Name != createdName {
+			t.Fatalf("expected both callers to get the same row, got %q and %q", createdName, result.user.Name)
+		}
+		if result.rowsAffected != 1 {
+			t.Fatalf("expected rows affected to be 1, got %d", result.rowsAffected)
+		}
+	}
+
+	var count int64
+	if err := DB.Model(&firstOrCreateRaceUser{}).Where("email = ?", email).Count(&count).Error; err != nil {
+		t.Fatalf("failed to count users, got error %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected only one row to be created, got %d", count)
+	}
+}
+
+func TestFirstOrCreateConcurrentInTransaction(t *testing.T) {
+	tidbSkip(t, "concurrent write transactions are not supported")
+
+	if name := DB.Dialector.Name(); name == "sqlite" || name == "sqlserver" {
+		t.Skipf("skip %s due to concurrent write transaction limitations", name)
+	}
+
+	if err := DB.Migrator().DropTable(&firstOrCreateRaceUser{}); err != nil {
+		t.Fatalf("failed to drop table, got error %v", err)
+	}
+	if err := DB.AutoMigrate(&firstOrCreateRaceUser{}); err != nil {
+		t.Fatalf("failed to migrate table, got error %v", err)
+	}
+
+	email := fmt.Sprintf("first-or-create-tx-%d@example.com", time.Now().UnixNano())
+	var ready sync.WaitGroup
+	ready.Add(2)
+	release := make(chan struct{})
+
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results <- DB.Transaction(func(tx *gorm.DB) error {
+				user := firstOrCreateRaceUser{Email: email}
+				user.beforeCreate = func() {
+					ready.Done()
+					<-release
+				}
+
+				if err := tx.Where(&firstOrCreateRaceUser{Email: email}).
+					Attrs(&firstOrCreateRaceUser{Name: fmt.Sprintf("user-%d", i)}).
+					FirstOrCreate(&user).Error; err != nil {
+					return err
+				}
+
+				var found firstOrCreateRaceUser
+				return tx.Where("email = ?", email).First(&found).Error
+			})
+		}(i)
+	}
+
+	ready.Wait()
+	close(release)
+	wg.Wait()
+	close(results)
+
+	for err := range results {
+		if err != nil {
+			t.Fatalf("failed to first or create in transaction, got error %v", err)
+		}
+	}
+
+	var count int64
+	if err := DB.Model(&firstOrCreateRaceUser{}).Where("email = ?", email).Count(&count).Error; err != nil {
+		t.Fatalf("failed to count users, got error %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected only one row to be created, got %d", count)
 	}
 }
 
