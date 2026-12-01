@@ -6,7 +6,17 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 )
+
+func softDeleteFieldOf(s *schema.Schema) *schema.Field {
+	for _, c := range s.DeleteClauses {
+		if sd, ok := c.(gorm.SoftDeleteDeleteClause); ok {
+			return sd.Field
+		}
+	}
+	return nil
+}
 
 // ConvertMapToValuesForCreate convert map to values
 func ConvertMapToValuesForCreate(stmt *gorm.Statement, mapValue map[string]interface{}) (values clause.Values) {

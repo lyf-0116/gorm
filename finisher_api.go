@@ -117,7 +117,11 @@ func (db *DB) Save(value interface{}) (tx *DB) {
 		updateTx := tx.callbacks.Update().Execute(tx.Session(&Session{Initialized: true}))
 
 		if updateTx.Error == nil && updateTx.RowsAffected == 0 && !updateTx.DryRun && !selectedUpdate {
-			return tx.Session(&Session{SkipHooks: true}).Clauses(clause.OnConflict{UpdateAll: true}).Create(value)
+			// RowsAffected == 0 also matches soft deleted rows the UPDATE could not see, so let the
+			// upsert judge existence instead of the row count, and skip association callbacks that
+			// already ran during the update pass
+			return tx.Session(&Session{SkipHooks: true}).Omit(clause.Associations).
+				Clauses(clause.OnConflict{UpdateAll: true}).Set("gorm:resurrect_soft_deleted", true).Create(value)
 		}
 
 		return updateTx

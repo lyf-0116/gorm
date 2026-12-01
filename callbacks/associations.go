@@ -158,7 +158,9 @@ func SaveAfterAssociations(create bool) func(db *gorm.DB) {
 					if elems.Len() > 0 {
 						assignmentColumns := make([]string, 0, len(rel.References))
 						for _, ref := range rel.References {
-							assignmentColumns = append(assignmentColumns, ref.ForeignKey.DBName)
+							if ref.OwnPrimaryKey || ref.PrimaryValue != "" {
+								assignmentColumns = append(assignmentColumns, ref.ForeignKey.DBName)
+							}
 						}
 
 						saveAssociations(db, rel, elems, selectColumns, restricted, assignmentColumns)
@@ -178,7 +180,9 @@ func SaveAfterAssociations(create bool) func(db *gorm.DB) {
 							} else if ref.PrimaryValue != "" {
 								db.AddError(ref.ForeignKey.Set(db.Statement.Context, f, ref.PrimaryValue))
 							}
-							assignmentColumns = append(assignmentColumns, ref.ForeignKey.DBName)
+							if ref.OwnPrimaryKey || ref.PrimaryValue != "" {
+								assignmentColumns = append(assignmentColumns, ref.ForeignKey.DBName)
+							}
 						}
 
 						saveAssociations(db, rel, f, selectColumns, restricted, assignmentColumns)
@@ -252,7 +256,9 @@ func SaveAfterAssociations(create bool) func(db *gorm.DB) {
 				if elems.Len() > 0 {
 					assignmentColumns := make([]string, 0, len(rel.References))
 					for _, ref := range rel.References {
-						assignmentColumns = append(assignmentColumns, ref.ForeignKey.DBName)
+						if ref.OwnPrimaryKey || ref.PrimaryValue != "" {
+							assignmentColumns = append(assignmentColumns, ref.ForeignKey.DBName)
+						}
 					}
 
 					saveAssociations(db, rel, elems, selectColumns, restricted, assignmentColumns)
@@ -367,6 +373,13 @@ func onConflictOption(stmt *gorm.Statement, s *schema.Schema, defaultUpdatingCol
 		onConflict.UpdateAll = stmt.DB.FullSaveAssociations
 		if !onConflict.UpdateAll {
 			onConflict.DoUpdates = clause.AssignmentColumns(defaultUpdatingColumns)
+
+			if field := softDeleteFieldOf(s); field != nil {
+				onConflict.DoUpdates = append(onConflict.DoUpdates, clause.Assignment{
+					Column: clause.Column{Name: field.DBName},
+					Value:  nil,
+				})
+			}
 		}
 	} else {
 		onConflict.DoNothing = true
@@ -416,6 +429,7 @@ func saveAssociations(db *gorm.DB, rel *schema.Relationship, rValues reflect.Val
 
 	if tx.Statement.FullSaveAssociations {
 		tx = tx.Set("gorm:update_track_time", true)
+		tx = tx.Set("gorm:resurrect_soft_deleted", true)
 	}
 
 	if len(selects) > 0 {

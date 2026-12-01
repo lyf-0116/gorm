@@ -369,13 +369,20 @@ func ConvertToCreateValues(stmt *gorm.Statement) (values clause.Values) {
 			if stmt.Schema != nil && len(values.Columns) >= 1 {
 				selectColumns, restricted := stmt.SelectAndOmitColumns(true, true)
 
+				var softDeleteField *schema.Field
+				if _, ok := stmt.Get("gorm:resurrect_soft_deleted"); ok {
+					softDeleteField = softDeleteFieldOf(stmt.Schema)
+				}
+
 				columns := make([]string, 0, len(values.Columns)-1)
 				for _, column := range values.Columns {
 					if field := stmt.Schema.LookUpField(column.Name); field != nil {
 						if v, ok := selectColumns[field.DBName]; (ok && v) || (!ok && !restricted) {
 							if !field.PrimaryKey && (!field.HasDefaultValue || field.DefaultValueInterface != nil ||
 								strings.EqualFold(field.DefaultValue, "NULL")) && field.AutoCreateTime == 0 {
-								if field.AutoUpdateTime > 0 {
+								if softDeleteField != nil && field == softDeleteField {
+									onConflict.DoUpdates = append(onConflict.DoUpdates, clause.Assignment{Column: column, Value: nil})
+								} else if field.AutoUpdateTime > 0 {
 									assignment := clause.Assignment{Column: clause.Column{Name: field.DBName}, Value: curTime}
 									switch field.AutoUpdateTime {
 									case schema.UnixNanosecond:

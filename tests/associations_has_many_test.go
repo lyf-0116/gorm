@@ -572,3 +572,72 @@ func TestHasManyAssociationReplaceWithStructValue(t *testing.T) {
 		t.Errorf("invalid languages found for user, got %v", result.Languages)
 	}
 }
+
+func TestSaveAssociationsResurrectSoftDeleted(t *testing.T) {
+	user := *GetUser("save_resurrect_soft_deleted", Config{Pets: 2})
+
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatalf("errors happened when create: %v", err)
+	}
+
+	AssertAssociationCount(t, user, "Pets", 2, "AfterCreate")
+
+	// soft delete one pet, then re-save the parent with the same pets
+	if err := DB.Delete(user.Pets[0]).Error; err != nil {
+		t.Fatalf("errors happened when soft delete pet: %v", err)
+	}
+
+	AssertAssociationCount(t, user, "Pets", 1, "AfterSoftDelete")
+
+	if err := DB.Save(&user).Error; err != nil {
+		t.Fatalf("errors happened when re-save user: %v", err)
+	}
+
+	AssertAssociationCount(t, user, "Pets", 2, "AfterResurrect")
+
+	// the re-attached pet's deleted_at should be written back to NULL
+	var deletedPets int64
+	if err := DB.Unscoped().Model(&Pet{}).Where("user_id = ? AND deleted_at IS NOT NULL", user.ID).Count(&deletedPets).Error; err != nil {
+		t.Fatalf("errors happened when counting soft deleted pets: %v", err)
+	}
+	if deletedPets != 0 {
+		t.Fatalf("deleted_at should be written back to NULL, but %v pets are still soft deleted", deletedPets)
+	}
+
+	// no duplicated pets should be created by the re-save
+	var totalPets int64
+	if err := DB.Unscoped().Model(&Pet{}).Where("user_id = ?", user.ID).Count(&totalPets).Error; err != nil {
+		t.Fatalf("errors happened when counting pets: %v", err)
+	}
+	if totalPets != 2 {
+		t.Fatalf("expected 2 pets in total after re-save, got %v", totalPets)
+	}
+
+	// soft delete the parent itself, Save should resurrect it instead of
+	// mistaking the soft deleted row for a missing one
+	if err := DB.Delete(&user).Error; err != nil {
+		t.Fatalf("errors happened when soft delete user: %v", err)
+	}
+
+	if err := DB.Save(&user).Error; err != nil {
+		t.Fatalf("errors happened when re-save soft deleted user: %v", err)
+	}
+
+	var deletedUsers int64
+	if err := DB.Unscoped().Model(&User{}).Where("id = ? AND deleted_at IS NOT NULL", user.ID).Count(&deletedUsers).Error; err != nil {
+		t.Fatalf("errors happened when counting soft deleted users: %v", err)
+	}
+	if deletedUsers != 0 {
+		t.Fatalf("user's deleted_at should be written back to NULL, but the row is still soft deleted")
+	}
+
+	var totalUsers int64
+	if err := DB.Unscoped().Model(&User{}).Where("id = ?", user.ID).Count(&totalUsers).Error; err != nil {
+		t.Fatalf("errors happened when counting users: %v", err)
+	}
+	if totalUsers != 1 {
+		t.Fatalf("expected exactly 1 user row after re-save, got %v", totalUsers)
+	}
+
+	AssertAssociationCount(t, user, "Pets", 2, "AfterParentResurrect")
+}
